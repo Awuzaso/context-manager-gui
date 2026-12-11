@@ -1,18 +1,31 @@
 """
 Context Manager GUI (tkinter recreation).
 
-All backend actions are stubs that print to the terminal.
-Run with:  python3 context_manager_gui.py
+Contexts, their file aliases and notes are saved in a SQLite database
+(see wcm_store.py). Card and scanner actions are still stubs that print
+to the terminal.
+
+Run with:
+    python3 context_manager_gui.py                 # your real data
+    python3 context_manager_gui.py --sample-data   # sample data, not saved
+    python3 context_manager_gui.py --db PATH       # a different database
 
 Drag and drop of files needs:  python3 -m pip install tkinterdnd2
 (without it the app still runs, just without drag and drop)
 """
 
+import argparse
 import os
 import re
 import subprocess
+import sys
 import tkinter as tk
+from datetime import datetime
 from tkinter import ttk
+
+from sample_data import load_sample_data
+from wcm_store import (DEFAULT_DB_PATH, ContextStore, DuplicateItemError,
+                       DuplicateNameError, StoreError)
 
 try:
     from tkinterdnd2 import TkinterDnD, DND_FILES
@@ -20,25 +33,31 @@ try:
 except ImportError:
     DND_AVAILABLE = False
 
-# ---------------------------------------------------------------------------
-# Sample data
-# ---------------------------------------------------------------------------
-CONTEXTS = [
-    "Human Behavior", "Preparation Study", "Business Office", "M2M Workshop",
-    "VIST_271", "Context Manager", "CSE_Switch", "Admin Stuff",
-    "Application Dev", "HCI_Class", "Kaiser Project", "Colonias Project",
-    "PHP Tutorial", "Context Switch Data Analysis", "RW Swift ML",
-]
+NO_DATE = "..."   # shown when a context has never been activated
+NOTES_PLACEHOLDER = "Type your notes here."
+NOTES_AUTOSAVE_MS = 600   # save notes this long after the last keystroke
 
-FILES = [
-    ("cardWrap.graffle", "graffle"),
-    ("Assignment_1.oo3", "oo3"),
-    ("HCI_Class_Final.oo3", "oo3"),
-    ("Literature_Review", "folder"),
-    ("PythonScripts", "folder"),
-    ("Fabrication", "folder"),
-    ("DeviceEcology", "folder"),
-]
+CONTEXT_HEADINGS = {"name": "Created contexts",
+                    "accessed": "Date Last Accessed"}
+# Formats the "Date Last Accessed" column is read in when sorting by date.
+DATE_FORMATS = ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d",
+                "%m/%d/%Y %I:%M %p", "%m/%d/%Y")
+
+
+def natural_key(text):
+    """Case-insensitive sort key that orders 'New Context 2' before '10'."""
+    return [int(part) if part.isdigit() else part.lower()
+            for part in re.split(r"(\d+)", text)]
+
+
+def parse_date(text):
+    for fmt in DATE_FORMATS:
+        try:
+            return datetime.strptime(text.strip(), fmt)
+        except ValueError:
+            pass
+    return None   # e.g. "..." (never accessed / unknown)
+
 
 LEFT_BG = "#6b6b6b"
 RIGHT_BG = "#efe9b0"
@@ -170,14 +189,24 @@ class HoverTooltip:
             self.tip = None
 
 
+def format_timestamp(ts, empty=NO_DATE):
+    """'2026-12-09 16:20:31' -> '2026-12-09 16:20' (seconds are noise)."""
+    return ts[:16] if ts else empty
+
+
 class ContextManagerApp:
-    def __init__(self, root: tk.Tk):
+    def __init__(self, root: tk.Tk, store=None):
         self.root = root
         self.root.title("Context Manager")
         self.root.geometry("980x800")
         self.root.minsize(820, 640)
 
-        self.current_context = "HCI_Class"
+        # Without a store (e.g. in quick tests) use a throwaway one.
+        self.store = store if store is not None else ContextStore(":memory:")
+
+        self.current_context = None      # name shown in the heading
+        self.current_context_id = None   # its id in the database
+        self._item_ids = {}              # file row (path) -> item id
         self.scanner_connected = False
 
         self._build_styles()
@@ -195,15 +224,30 @@ class ContextManagerApp:
                             "contents.",
                      exclude=[self.files_section])
 
-        # Activation state: start with nothing activated. Pre-select the
-        # context named in the heading so "Activate Context" is ready to use.
+        # Activation state: start with nothing activated. Load the saved
+        # contexts and pre-select the most recently activated one, so
+        # "Activate Context" is ready to use.
         self.context_active = False
         self._setup_locking()
-        for iid in self.context_tree.get_children():
-            if self.context_tree.set(iid, "name") == self.current_context:
-                self.context_tree.selection_set(iid)
-                self.context_tree.see(iid)
+        recent = self._load_contexts()
+        if recent is not None:
+            iid = str(recent.id)
+            self.context_tree.selection_set(iid)
+            self.context_tree.see(iid)
+            self._set_current_context(iid)
         self._apply_activation_state()
+
+        # Save pending notes and close the database when the window closes,
+        # and also on ⌘Q / Quit from the app menu (which skips the above).
+        self.root.protocol("WM_DELETE_WINDOW", self.on_quit)
+        if self.root.tk.call("tk", "windowingsystem") == "aqua":
+            self.root.createcommand("::tk::mac::Quit", self.on_quit)
+
+        if not DND_AVAILABLE:
+            # Say so in the window, not just the terminal.
+            self.status_msg.config(
+                text="Drag and drop is off: tkinterdnd2 isn't installed for "
+                     "this Python", fg="#b91c1c")
 
     # ------------------------------------------------------------------ styles
     def _build_styles(self):
@@ -233,15 +277,22 @@ class ContextManagerApp:
             table_frame, columns=("name", "accessed"), show="headings",
             selectmode="browse",
         )
-        self.context_tree.heading("name", text="Created contexts", anchor="w")
-        self.context_tree.heading("accessed", text="Date Last Accessed", anchor="w")
+        # Clicking a column title sorts by it; clicking again reverses.
+        self._ctx_sort = None   # (column, descending) once sorted
+        for col in CONTEXT_HEADINGS:
+            self.context_tree.heading(
+                col, text=CONTEXT_HEADINGS[col], anchor="w",
+                command=lambda c=col: self.on_context_heading_clicked(c))
+        # Two quick clicks on a title arrive as a double-click, which Tk's
+        # own handler mistakes for a row click when the list is scrolled.
+        # Treat it as another sort click instead.
+        self.context_tree.bind("<Double-Button-1>",
+                               self.on_context_heading_double_clicked)
         self.context_tree.column("name", width=230, anchor="w")
         self.context_tree.column("accessed", width=170, anchor="w")
 
-        # Rows get auto-generated ids; the context name lives in the "name"
-        # column so it can be renamed.
-        for name in CONTEXTS:
-            self.context_tree.insert("", "end", values=(name, "..."))
+        # Rows are filled from the database by _load_contexts(); each row's
+        # id is the context's database id (as a string).
 
         xscroll = ttk.Scrollbar(table_frame, orient="horizontal",
                                 command=self.context_tree.xview)
@@ -312,7 +363,7 @@ class ContextManagerApp:
     # ------------------------------------------------------------- right side
     def _build_right(self, parent):
         self.context_title = tk.Label(
-            parent, text=f"Current Context: {self.current_context}",
+            parent, text="Current Context: (none)",
             bg=RIGHT_BG, font=("Helvetica", 18, "bold"),
         )
         self.context_title.pack(pady=(4, 10))
@@ -333,7 +384,7 @@ class ContextManagerApp:
             self.right_btns[text] = btn
 
         self.status_msg = tk.Label(
-            parent, text="cardWrap.graffle was added to HCI_Class",
+            parent, text="",
             bg=RIGHT_BG, fg="#9a9a9a", font=("Helvetica", 13),
         )
         self.status_msg.pack(pady=(6, 30))
@@ -367,10 +418,9 @@ class ContextManagerApp:
             self.file_tree.heading(col, text=label, anchor="w")
             self.file_tree.column(col, width=width, anchor="w")
 
-        for name, kind in FILES:
-            self._add_file_row(name, name, kind, "...")
+        # Rows are filled from the database by _load_items().
 
-        fx = ttk.Scrollbar(files_frame, orient="horizontal",
+        fx =ttk.Scrollbar(files_frame, orient="horizontal",
                            command=self.file_tree.xview)
         self.file_tree.configure(xscrollcommand=fx.set)
         self.file_tree.pack(fill="x")
@@ -385,8 +435,9 @@ class ContextManagerApp:
                 w.dnd_bind("<<DropLeave>>", self.on_drag_leave)
                 w.dnd_bind("<<Drop>>", self.on_files_dropped)
         else:
-            print("[Files] tkinterdnd2 not installed - drag and drop disabled "
-                  "(pip install tkinterdnd2)")
+            print("[Files] tkinterdnd2 not installed for this Python - drag "
+                  f"and drop disabled. Install it with:\n    {sys.executable} "
+                  "-m pip install tkinterdnd2")
 
         self.file_tree.bind("<<TreeviewSelect>>", self.on_file_selected)
         self.file_tree.bind("<Double-1>", self.on_file_double_clicked)
@@ -410,62 +461,142 @@ class ContextManagerApp:
         tk.Label(parent, text="Your Notes", bg=RIGHT_BG,
                  font=("Helvetica", 13)).pack(anchor="w", padx=20)
 
+        # One note per context, saved automatically while you type.
+        self._notes_placeholder = True   # showing NOTES_PLACEHOLDER?
+        self._notes_saved_text = ""      # what the database last got
+        self._notes_after = None         # pending autosave timer
         self.notes = tk.Text(parent, height=8, wrap="word",
                              font=("Helvetica", 14), relief="flat", bd=4)
-        self.notes.insert("1.0", "Type your notes here.")
+        self.notes.insert("1.0", NOTES_PLACEHOLDER)
         self.notes.pack(fill="both", expand=True, padx=20, pady=(2, 4))
         self.notes.bind("<FocusIn>", self.on_notes_focus)
-        self.notes.bind("<FocusOut>", self.on_notes_saved)
+        self.notes.bind("<FocusOut>", self.on_notes_focus_out)
+        self.notes.bind("<KeyRelease>", self.on_notes_typed)
 
     # ---------------------------------------------------------------- actions
     def _selected_context_iid(self):
         sel = self.context_tree.selection()
         return sel[0] if sel else None
 
-    def _selected_context(self):
-        iid = self._selected_context_iid()
-        return self.context_tree.set(iid, "name") if iid else None
+    def _report(self, message):
+        """Show an error/notice in the status line and the terminal."""
+        print(f"[Store] {message}")
+        self.status_msg.config(text=message)
 
-    def _context_names(self, exclude_iid=None):
-        return [self.context_tree.set(i, "name")
-                for i in self.context_tree.get_children() if i != exclude_iid]
+    def _load_contexts(self):
+        """Fill the context list from the database. Returns the most
+        recently activated context (or None)."""
+        contexts = self.store.list_contexts()
+        for ctx in contexts:
+            self.context_tree.insert(
+                "", "end", iid=str(ctx.id),
+                values=(ctx.name, format_timestamp(ctx.last_accessed_at)))
+        print(f"[Store] Loaded {len(contexts)} context(s)")
+        dated = [c for c in contexts if c.last_accessed_at]
+        return max(dated, key=lambda c: c.last_accessed_at, default=None)
 
-    def _set_current_context(self, name):
-        self.current_context = name
+    def _set_current_context(self, iid):
+        """Make the context in row `iid` (or none) the current one and show
+        its files and note on the right."""
+        self._flush_notes()   # save the previous context's note first
+        if iid is None or not self.context_tree.exists(iid):
+            self.current_context, self.current_context_id = None, None
+        else:
+            self.current_context = self.context_tree.set(iid, "name")
+            self.current_context_id = int(iid)
+        self._refresh_heading()
+        self._load_items()
+        self._load_notes()
+
+    def _refresh_heading(self):
         self.context_title.config(
-            text=f"Current Context: {name if name else '(none)'}")
+            text=f"Current Context: {self.current_context or '(none)'}")
 
     def _selected_file(self):
         sel = self.file_tree.selection()
         return sel[0] if sel else None
 
     def on_context_selected(self, _event=None):
-        ctx = self._selected_context()
+        iid = self._selected_context_iid()
         self._apply_activation_state()   # updates Delete / Activate buttons
-        if not ctx:
+        if not iid:
             return
-        print(f"[Context List] Selected context: {ctx}")
-        if ctx != self.current_context:
-            self._set_current_context(ctx)
-            print(f"[Context List] Switched current context to: {ctx}")
+        name = self.context_tree.set(iid, "name")
+        print(f"[Context List] Selected context: {name}")
+        if int(iid) != self.current_context_id:
+            self._set_current_context(iid)
+            print(f"[Context List] Switched current context to: {name}")
 
     # ------------------------------------------------ add / delete / rename
-    def _next_new_context_name(self):
-        """'New Context N', N = one more than the highest existing number."""
-        numbers = [int(m.group(1)) for m in
-                   (re.fullmatch(r"New Context (\d+)", n)
-                    for n in self._context_names()) if m]
-        return f"New Context {max(numbers, default=0) + 1}"
-
     def on_add_context(self):
         self._commit_rename()
-        name = self._next_new_context_name()
-        iid = self.context_tree.insert("", "end", values=(name, "..."))
-        print(f"[Context List] Added context: {name}")
+        try:
+            ctx = self.store.add_context()   # named "New Context N"
+        except StoreError as exc:
+            self._report(f"Couldn't add a context: {exc}")
+            return
+        iid = self.context_tree.insert("", "end", iid=str(ctx.id),
+                                       values=(ctx.name, NO_DATE))
+        print(f"[Context List] Added context: {ctx.name}")
+        self._resort_contexts()   # keep the list in the chosen order
         self.context_tree.selection_set(iid)
         self.context_tree.see(iid)
         # Open the rename box straight away (like a new Finder folder).
         self.context_tree.after_idle(lambda: self._start_rename(iid))
+
+    # ---------------------------------------------------------------- sorting
+    def on_context_heading_clicked(self, col):
+        self._commit_rename()
+        if self._ctx_sort and self._ctx_sort[0] == col:
+            descending = not self._ctx_sort[1]   # same column: flip order
+        else:
+            descending = False                    # new column: ascending
+        self._ctx_sort = (col, descending)
+        self._resort_contexts()
+        print(f"[Context List] Sorted by {CONTEXT_HEADINGS[col]} "
+              f"({'descending' if descending else 'ascending'})")
+
+    def on_context_heading_double_clicked(self, event):
+        tree = self.context_tree
+        if tree.identify_region(event.x, event.y) != "heading":
+            return None   # double-click on a row: leave to normal handling
+        col_ref = tree.identify_column(event.x)   # e.g. "#1"
+        cols = tree["columns"]
+        index = int(col_ref.lstrip("#") or 0) - 1
+        if 0 <= index < len(cols):
+            self.on_context_heading_clicked(cols[index])
+        return "break"
+
+    def _resort_contexts(self):
+        """Re-order rows by the current sort (no-op if never sorted)."""
+        if not self._ctx_sort:
+            return
+        col, descending = self._ctx_sort
+        rows = list(self.context_tree.get_children())
+
+        if col == "name":
+            rows.sort(key=lambda i: natural_key(self.context_tree.set(i, col)),
+                      reverse=descending)
+        else:
+            # Real dates first (in the chosen order); unknown ones ("...")
+            # always go to the bottom, keeping their relative order.
+            dated = [(parse_date(self.context_tree.set(i, col)), i)
+                     for i in rows]
+            known = sorted((d for d in dated if d[0]), key=lambda d: d[0],
+                           reverse=descending)
+            rows = [i for _, i in known] + [i for d, i in dated if not d]
+
+        for index, iid in enumerate(rows):
+            self.context_tree.move(iid, "", index)
+
+        # Show ▲ / ▼ on the sorted column only.
+        for c, title in CONTEXT_HEADINGS.items():
+            arrow = (" ▼" if descending else " ▲") if c == col else ""
+            self.context_tree.heading(c, text=title + arrow)
+
+        sel = self._selected_context_iid()
+        if sel:
+            self.context_tree.see(sel)
 
     def on_delete_context(self):
         iid = self._selected_context_iid()
@@ -473,10 +604,18 @@ class ContextManagerApp:
             return
         self._cancel_rename()
         name = self.context_tree.set(iid, "name")
+        try:
+            # Also deletes the context's file aliases, cards and note.
+            self.store.delete_context(int(iid))
+        except StoreError as exc:
+            self._report(f"Couldn't delete {name}: {exc}")
+            return
         self.context_tree.delete(iid)
         print(f"[Context List] Deleted context: {name}")
         self.status_msg.config(text=f"Context {name} was deleted")
-        if name == self.current_context:
+        if int(iid) == self.current_context_id:
+            self._cancel_notes_autosave()   # its note is gone with it
+            self._notes_saved_text = self._notes_text()
             self._set_current_context(None)
         self._apply_activation_state()
 
@@ -545,14 +684,22 @@ class ContextManagerApp:
         if not new or new == old:
             print(f"[Context List] Name unchanged: {old}")
             return
-        if new in self._context_names(exclude_iid=iid):
+        try:
+            ctx = self.store.rename_context(int(iid), new)
+        except DuplicateNameError:
+            # Names are unique regardless of upper/lower case.
             print(f"[Context List] Rename rejected, {new!r} already exists")
             self.status_msg.config(text=f"A context named {new} already exists")
             return
-        self.context_tree.set(iid, "name", new)
-        print(f"[Context List] Renamed context: {old!r} -> {new!r}")
-        if self.current_context == old:
-            self._set_current_context(new)
+        except StoreError as exc:
+            self._report(f"Couldn't rename {old}: {exc}")
+            return
+        self.context_tree.set(iid, "name", ctx.name)
+        print(f"[Context List] Renamed context: {old!r} -> {ctx.name!r}")
+        if int(iid) == self.current_context_id:
+            self.current_context = ctx.name
+            self._refresh_heading()
+        self._resort_contexts()
 
     def on_popup_toggled(self):
         print(f"[Pop-Up Box] Enabled: {self.popup_var.get()}")
@@ -572,18 +719,27 @@ class ContextManagerApp:
 
     def on_activate_context(self):
         self._commit_rename()
-        ctx = self._selected_context()
-        if not ctx:
+        iid = self._selected_context_iid()
+        if not iid:
             print("[Context] Activate Context: no context selected")
             return
+        try:
+            ctx = self.store.mark_accessed(int(iid))   # Date Last Accessed
+        except StoreError as exc:
+            self._report(f"Couldn't activate: {exc}")
+            return
+        self.context_tree.set(iid, "accessed",
+                              format_timestamp(ctx.last_accessed_at))
+        self._resort_contexts()
         self.context_active = True
         self._apply_activation_state()
-        print(f"[Context] Activate Context: {ctx}")
-        self.status_msg.config(text=f"{ctx} activated")
+        print(f"[Context] Activate Context: {ctx.name}")
+        self.status_msg.config(text=f"{ctx.name} activated")
 
     def on_close_context(self):
         if not self.context_active:
             return
+        self._flush_notes()
         self.context_active = False
         self._apply_activation_state()
         print(f"[Context] Close Current Context: {self.current_context}")
@@ -643,8 +799,7 @@ class ContextManagerApp:
         self._set_tree_locked(self.file_tree, not active)
         self.remove_btn.config(
             state=on(active and self._selected_file() is not None))
-        self.notes.config(state=on(active),
-                          fg="black" if active else "#9a9a9a")
+        self.notes.config(state=on(active), fg=self._notes_fg())
 
     def on_associate_card(self):
         print(f"[Card] Associate Card with: {self.current_context}")
@@ -669,6 +824,14 @@ class ContextManagerApp:
         f = self._selected_file()
         if f:
             name = os.path.basename(f)
+            item_id = self._item_ids.get(f)
+            try:
+                if item_id is not None:
+                    self.store.remove_item(item_id)
+            except StoreError as exc:
+                self._report(f"Couldn't remove {name}: {exc}")
+                return
+            self._item_ids.pop(f, None)
             print(f"[Files] Remove File from Context: {f} "
                   f"(context: {self.current_context})")
             self.file_tree.delete(f)
@@ -773,23 +936,42 @@ class ContextManagerApp:
 
     def on_path_item_clicked(self, path):
         print(f"[Path Bar] File clicked: {path}")
-        self._open_in_os(path)
+        if self._open_in_os(path):
+            self._record_item_opened(path)
+
+    def _record_item_opened(self, path):
+        """Update the item's Date Last Opened (database and list)."""
+        item_id = self._item_ids.get(path)
+        if item_id is None:
+            return
+        try:
+            self.store.mark_item_opened(item_id)
+        except StoreError as exc:
+            self._report(f"Couldn't record opening {path}: {exc}")
+            return
+        for item in self.store.list_items(self.current_context_id):
+            if item.id == item_id and self.file_tree.exists(path):
+                self.file_tree.set(path, "opened",
+                                   format_timestamp(item.last_opened_at, ""))
 
     def _open_in_os(self, path):
-        """Open a folder in Finder, or a file in its default app (macOS `open`)."""
+        """Open a folder in Finder, or a file in its default app (macOS
+        `open`). Returns True if it was opened."""
         name = os.path.basename(path) or path
         if not os.path.exists(path):
             print(f"[Path Bar] Can't open, no longer exists: {path}")
             self.status_msg.config(text=f"{name} could not be found")
-            return
+            return False
         try:
             # Popen (not run) so the GUI doesn't wait for the app to launch.
             subprocess.Popen(["open", path])
             print(f"[Path Bar] Opened: {path}")
             self.status_msg.config(text=f"Opened {name}")
+            return True
         except OSError as exc:
             print(f"[Path Bar] Failed to open {path}: {exc}")
             self.status_msg.config(text=f"{name} could not be opened")
+            return False
 
     # ----------------------------------------------------------- drag & drop
     def _add_file_row(self, iid, name, kind, opened=""):
@@ -813,6 +995,8 @@ class ContextManagerApp:
 
     def on_drag_enter(self, event):
         if not self.context_active:
+            self.status_msg.config(
+                text="Activate a context before adding files")
             return "refuse_drop"
         self.files_section.config(highlightbackground=DROP_HIGHLIGHT)
         return event.action
@@ -825,6 +1009,8 @@ class ContextManagerApp:
         self.files_section.config(highlightbackground=RIGHT_BG)
         if not self.context_active:
             print("[Files] Drop ignored - activate a context first")
+            self.status_msg.config(
+                text="Activate a context before adding files")
             return "refuse_drop"
         # event.data is a Tcl list; paths with spaces come wrapped in {}.
         paths = self.root.tk.splitlist(event.data)
@@ -832,12 +1018,18 @@ class ContextManagerApp:
         for raw in paths:
             path = os.path.normpath(raw)
             name = os.path.basename(path)
-            if self.file_tree.exists(path):
+            kind = self._kind_for(path)
+            try:
+                item = self.store.add_item(self.current_context_id, path, kind)
+            except DuplicateItemError:
                 print(f"[Files] Already in context, skipped: {path}")
                 continue
-            kind = self._kind_for(path)
-            self._add_file_row(path, name, kind)
-            last_added = path
+            except StoreError as exc:
+                self._report(f"Couldn't add {name}: {exc}")
+                continue
+            self._add_file_row(item.path, item.name, item.kind)
+            self._item_ids[item.path] = item.id
+            last_added = item.path
             print(f"[Files] Dropped file added to {self.current_context}: "
                   f"name={name!r}, kind={kind!r}, path={path!r}")
             self.status_msg.config(
@@ -846,17 +1038,121 @@ class ContextManagerApp:
             self.file_tree.see(last_added)
         return event.action
 
-    def on_notes_focus(self, _event=None):
-        if self.notes.get("1.0", "end-1c") == "Type your notes here.":
-            self.notes.delete("1.0", "end")
+    # ------------------------------------------------------------ file list
+    def _load_items(self):
+        """Show the current context's file aliases in File Alias Contents."""
+        self.file_tree.delete(*self.file_tree.get_children())
+        self._item_ids = {}
+        if self.current_context_id is not None:
+            for item in self.store.list_items(self.current_context_id):
+                self._add_file_row(item.path, item.name, item.kind,
+                                   format_timestamp(item.last_opened_at, ""))
+                self._item_ids[item.path] = item.id
+        # Keep new rows greyed out / clickable to match the activation state.
+        self._set_tree_locked(self.file_tree, not self.context_active)
+        self._update_path_bar(None)
 
-    def on_notes_saved(self, _event=None):
-        text = self.notes.get("1.0", "end-1c")
-        print(f"[Notes] Notes for {self.current_context}: {text!r}")
+    # ---------------------------------------------------------------- notes
+    def _notes_text(self):
+        return "" if self._notes_placeholder else self.notes.get("1.0", "end-1c")
+
+    def _notes_fg(self):
+        greyed = self._notes_placeholder or not self.context_active
+        return "#9a9a9a" if greyed else "black"
+
+    def _show_notes(self, text):
+        """Put `text` (or the placeholder if empty) in the notes box."""
+        state = self.notes.cget("state")
+        self.notes.config(state="normal")   # a disabled Text can't be edited
+        self.notes.delete("1.0", "end")
+        self._notes_placeholder = not text
+        self.notes.insert("1.0", text or NOTES_PLACEHOLDER)
+        self.notes.config(state=state, fg=self._notes_fg())
+
+    def _load_notes(self):
+        ctx = (self.store.get_context(self.current_context_id)
+               if self.current_context_id is not None else None)
+        text = ctx.notes if ctx else ""
+        self._notes_saved_text = text
+        self._show_notes(text)
+
+    def _cancel_notes_autosave(self):
+        if self._notes_after is not None:
+            self.root.after_cancel(self._notes_after)
+            self._notes_after = None
+
+    def _flush_notes(self):
+        """Save the note now if it changed since the last save."""
+        self._cancel_notes_autosave()
+        if self.current_context_id is None:
+            return
+        text = self._notes_text()
+        if text == self._notes_saved_text:
+            return
+        try:
+            self.store.set_notes(self.current_context_id, text)
+        except StoreError as exc:
+            self._report(f"Notes not saved: {exc}")
+            return
+        self._notes_saved_text = text
+        print(f"[Notes] Saved notes for {self.current_context}")
+
+    def on_notes_focus(self, _event=None):
+        if self._notes_placeholder and self.notes.cget("state") == "normal":
+            self.notes.delete("1.0", "end")
+            self._notes_placeholder = False
+            self.notes.config(fg=self._notes_fg())
+
+    def on_notes_typed(self, _event=None):
+        """Autosave shortly after the user stops typing."""
+        if self.notes.cget("state") != "normal" or self._notes_placeholder:
+            return
+        self._cancel_notes_autosave()
+        self._notes_after = self.root.after(NOTES_AUTOSAVE_MS,
+                                            self._flush_notes)
+
+    def on_notes_focus_out(self, _event=None):
+        self._flush_notes()
+        if not self._notes_text():
+            self._show_notes("")   # bring back the placeholder
+
+    # ----------------------------------------------------------------- quit
+    def on_quit(self):
+        self._commit_rename()
+        self._flush_notes()
+        self.store.close()
+        print("[Store] Saved and closed the database")
+        self.root.destroy()
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(
+        description="WCM Context Manager prototype")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument(
+        "--sample-data", action="store_true",
+        help="start with the old sample contexts and files in a temporary "
+             "in-memory database (nothing is saved)")
+    source.add_argument(
+        "--db", default=DEFAULT_DB_PATH, metavar="PATH",
+        help=f"database file to use (default: {DEFAULT_DB_PATH})")
+    return parser.parse_args(argv)
 
 
 if __name__ == "__main__":
+    args = parse_args()
+    if args.sample_data:
+        store = ContextStore(":memory:")
+        load_sample_data(store)
+        print("[Store] Using a temporary sample database - changes are "
+              "not saved")
+    else:
+        store = ContextStore(args.db)
+        print(f"[Store] Using database: {store.path}")
+
     # TkinterDnD.Tk is a drop-in replacement for tk.Tk that enables DnD.
     root = TkinterDnD.Tk() if DND_AVAILABLE else tk.Tk()
-    ContextManagerApp(root)
+    ContextManagerApp(root, store)
+    if args.sample_data:
+        root.title("Context Manager — sample data (not saved)")
     root.mainloop()
