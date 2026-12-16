@@ -7,7 +7,8 @@ import unittest
 
 from wcm_store import (
     CardInUseError, ContextStore, DuplicateItemError, DuplicateNameError,
-    SCHEMA_VERSION, StoreError, UnknownContextError, normalize_card_uid,
+    SCHEMA_VERSION, StoreError, UnknownContextError, _SCHEMA_V1,
+    normalize_card_uid,
 )
 
 
@@ -191,7 +192,60 @@ class TestCards(StoreTestCase):
             self.store.associate_card(999, "AAAA")
 
 
+class TestWindows(StoreTestCase):
+    FINDER = [{"x": -5, "y": 30, "width": 800, "height": 400,
+               "minimized": False, "tabs": ["/f/50% n\u00e1me"], "active_tab": 0}]
+
+    def setUp(self):
+        super().setUp()
+        self.ctx = self.store.add_context("A")
+
+    def test_nothing_saved_yet(self):
+        self.assertEqual(self.store.load_windows(self.ctx.id), {})
+
+    def test_save_and_load_per_context(self):
+        other = self.store.add_context("B")
+        saved = {"finder": self.FINDER, "firefox": []}
+        self.store.save_windows(self.ctx.id, saved)
+        self.assertEqual(self.store.load_windows(self.ctx.id), saved)
+        self.assertEqual(self.store.load_windows(other.id), {})
+
+    def test_saving_replaces_but_keeps_apps_not_mentioned(self):
+        self.store.save_windows(self.ctx.id, {"finder": self.FINDER,
+                                              "firefox": self.FINDER})
+        self.store.save_windows(self.ctx.id, {"finder": []})
+        self.assertEqual(self.store.load_windows(self.ctx.id),
+                         {"finder": [], "firefox": self.FINDER})
+
+    def test_unknown_context(self):
+        with self.assertRaises(UnknownContextError):
+            self.store.save_windows(999, {"finder": []})
+
+    def test_deleted_with_the_context(self):
+        self.store.save_windows(self.ctx.id, {"finder": self.FINDER})
+        self.store.delete_context(self.ctx.id)
+        self.assertEqual(self.store.load_windows(self.ctx.id), {})
+
+
 class TestCascadeAndPersistence(unittest.TestCase):
+    def test_version_1_database_is_upgraded_with_its_data(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "wcm.sqlite3")
+            old = sqlite3.connect(path)
+            old.executescript(_SCHEMA_V1 + """
+                INSERT INTO contexts (name, created_at, notes)
+                    VALUES ('Thesis', '2026-01-01 10:00:00', 'hello');
+                PRAGMA user_version = 1;""")
+            old.close()
+            for _ in range(2):      # upgrading, then opening it again
+                with ContextStore(path) as store:
+                    (ctx,) = store.list_contexts()
+                    self.assertEqual((ctx.name, ctx.notes),
+                                     ("Thesis", "hello"))
+                    store.save_windows(ctx.id, {"finder": []})
+                    self.assertEqual(store.load_windows(ctx.id),
+                                     {"finder": []})
+
     def test_deleting_context_removes_its_items_and_cards(self):
         with ContextStore(":memory:") as store:
             ctx = store.add_context("Gone")
