@@ -12,3 +12,6 @@ venv/
 # Editor settings
 .vscode/
 .idea/
+
+# Dissertation reference copy (kept local, not published)
+dissertationFinal_osazuwaOkundaye.pdf
