@@ -3,8 +3,8 @@ Context Manager GUI (tkinter recreation).
 
 Contexts, their file aliases and notes are saved in a SQLite database
 (see wcm_store.py). Closing a context saves and closes the open Finder and
-Firefox windows, and activating it reopens them (see resumption.py). Card and
-scanner actions are still stubs that print to the terminal.
+Firefox windows, and activating it reopens them (see resumption.py). Placing
+a card on the card reader switches to its context (see card_reader.py).
 
 Run with:
     python3 context_manager_gui.py                 # your real data
@@ -12,7 +12,8 @@ Run with:
     python3 context_manager_gui.py --db PATH       # a different database
 
 Drag and drop of files needs:  python3 -m pip install tkinterdnd2
-(without it the app still runs, just without drag and drop)
+The card reader needs:          python3 -m pip install pyserial
+(without them the app still runs, just without those features)
 """
 
 import argparse
@@ -25,10 +26,11 @@ import tkinter as tk
 from datetime import datetime
 from tkinter import ttk
 
+from card_reader import CardReader
 from resumption import ContextWindows
 from sample_data import load_sample_data
-from wcm_store import (DEFAULT_DB_PATH, ContextStore, DuplicateItemError,
-                       DuplicateNameError, StoreError)
+from wcm_store import (DEFAULT_DB_PATH, CardInUseError, ContextStore,
+                       DuplicateItemError, DuplicateNameError, StoreError)
 
 try:
     from tkinterdnd2 import TkinterDnD, DND_FILES
@@ -198,7 +200,7 @@ def format_timestamp(ts, empty=NO_DATE):
 
 
 class ContextManagerApp:
-    def __init__(self, root: tk.Tk, store=None, windows=None):
+    def __init__(self, root: tk.Tk, store=None, windows=None, reader=None):
         """`windows` (a ContextWindows) saves, closes and reopens the Finder
         and Firefox windows; without it they are left alone."""
         self.root = root
@@ -214,7 +216,14 @@ class ContextManagerApp:
         self.current_context = None      # name shown in the heading
         self.current_context_id = None   # its id in the database
         self._item_ids = {}              # file row (path) -> item id
-        self.scanner_connected = False
+
+        self.reader = reader if reader is not None else CardReader()
+        self.scanner_on = False          # connected, or trying to
+        self._card_on_reader = None      # its id
+        self._card_to_open = None        # placed, but not acted on yet
+        self._card_lifted = None         # lifted, but not acted on yet
+        self._lift_dialog = None
+        self._reader_after = None
 
         self._build_styles()
 
@@ -712,18 +721,118 @@ class ContextManagerApp:
     def on_popup_toggled(self):
         print(f"[Pop-Up Box] Enabled: {self.popup_var.get()}")
 
+    # ---------------------------------------------------------- card reader
     def on_connect(self):
-        self.scanner_connected = not self.scanner_connected
-        if self.scanner_connected:
-            self.led.itemconfig(self.led_dot, fill=LED_ON)
-            self.scanner_label.config(text="Scanner is connected.")
-            self.connect_btn.config(text="Disconnect")
-            print("[Scanner] Connect clicked -> scanner connected")
+        if self.scanner_on:
+            self.reader.stop()
+            self._show_scanner("Scanner is disconnected.", on=False)
+            print("[Scanner] Disconnected")
         else:
-            self.led.itemconfig(self.led_dot, fill=LED_OFF)
-            self.scanner_label.config(text="Scanner is disconnected.")
-            self.connect_btn.config(text="Connect")
-            print("[Scanner] Disconnect clicked -> scanner disconnected")
+            print("[Scanner] Connecting")
+            self._show_scanner("Connecting to scanner…", on=True)
+            self.reader.start()
+            self._poll_reader()
+
+    def _show_scanner(self, text, on, connected=False):
+        self.scanner_on = on
+        self.led.itemconfig(self.led_dot, fill=LED_ON if connected else LED_OFF)
+        self.scanner_label.config(text=text)
+        self.connect_btn.config(text="Disconnect" if on else "Connect")
+        if not on:
+            # Losing the reader isn't the same as lifting the card: the
+            # context stays open.
+            self._card_on_reader = self._card_lifted = None
+
+    def _poll_reader(self):
+        if not self.scanner_on:
+            return
+        if self._reader_after is not None:
+            self.root.after_cancel(self._reader_after)
+        self._reader_after = self.root.after(100, self._poll_reader)
+        for kind, value in self.reader.poll():
+            print(f"[Scanner] {kind}: {value}")
+            if kind == "connected":
+                self._show_scanner("Scanner is connected.", on=True,
+                                   connected=True)
+            elif kind == "disconnected":
+                self._show_scanner("Scanner is disconnected.", on=False)
+                self.status_msg.config(text=value)
+            elif kind == "placed":
+                self._card_on_reader = self._card_to_open = value
+                self._card_lifted = None
+                self._dismiss_lift_dialog()
+                self._follow_card()
+            elif kind == "removed":
+                self._card_on_reader, self._card_lifted = None, value
+                if not self.popup_var.get():
+                    # It would be opened only to be closed again.
+                    self._card_to_open = None
+                self._follow_card()
+
+    def _follow_card(self):
+        """Act on the last card placed or lifted. While windows are being
+        opened or closed this waits; it is called again afterwards."""
+        if self._busy:
+            return
+        if self._card_to_open:
+            uid, self._card_to_open = self._card_to_open, None
+            ctx = self.store.context_for_card(uid)
+            if ctx is None:
+                self.status_msg.config(text="New card. " + (
+                    f"Press Associate Card to link it to {self.current_context}"
+                    if self.context_active else
+                    "Activate a context, then press Associate Card to link it"))
+            elif not self.context_active:
+                iid = str(ctx.id)
+                self._commit_rename()
+                self.context_tree.selection_set(iid)
+                self.context_tree.see(iid)
+                self._set_current_context(iid)
+                self.on_activate_context()
+            elif ctx.id != self.current_context_id:
+                self._card_to_open = uid    # opened once this one has closed
+                self.on_close_context()
+                return
+        if self._card_lifted and not self._busy:
+            uid, self._card_lifted = self._card_lifted, None
+            ctx = self.store.context_for_card(uid)
+            if (self.context_active and ctx is not None
+                    and ctx.id == self.current_context_id):
+                if self.popup_var.get():
+                    self._ask_to_close()
+                else:
+                    self.on_close_context()
+
+    def _ask_to_close(self):
+        """The card was lifted: offer to close its context."""
+        self._dismiss_lift_dialog()
+        # Not tied to the main window, which may be minimized or hidden
+        # behind the windows being worked in.
+        dialog = self._lift_dialog = tk.Toplevel(self.root, padx=24, pady=18)
+        dialog.title("Card removed")
+        dialog.resizable(False, False)
+        dialog.attributes("-topmost", True)
+        dialog.protocol("WM_DELETE_WINDOW", self._dismiss_lift_dialog)
+        dialog.bind("<Escape>", lambda e: self._dismiss_lift_dialog())
+        text = f"Close {self.current_context}?"
+        if self.windows is not None:
+            text += ("\n\nIts Finder and Firefox windows will be saved and "
+                     "closed.")
+        tk.Label(dialog, text=text, font=("Helvetica", 14), wraplength=320,
+                 justify="left").pack(pady=(0, 16))
+        tk.Button(dialog, text="Close Context", width=13,
+                  command=self.on_close_context).pack(side="right")
+        tk.Button(dialog, text="Keep Open", width=13,
+                  command=self._dismiss_lift_dialog).pack(side="right", padx=8)
+        dialog.update_idletasks()
+        x = (dialog.winfo_screenwidth() - dialog.winfo_reqwidth()) // 2
+        y = (dialog.winfo_screenheight() - dialog.winfo_reqheight()) // 3
+        dialog.geometry(f"+{x}+{y}")
+
+    def _dismiss_lift_dialog(self):
+        if self._lift_dialog is not None:
+            self._lift_dialog.destroy()
+            self._lift_dialog = None
 
     def on_activate_context(self):
         self._commit_rename()
@@ -750,6 +859,7 @@ class ContextManagerApp:
     def on_close_context(self):
         if not self.context_active or self._busy:
             return
+        self._dismiss_lift_dialog()
         self._flush_notes()
         print(f"[Context] Close Current Context: {self.current_context}")
         if self.windows is None:
@@ -766,6 +876,7 @@ class ContextManagerApp:
         self.context_active = False
         self._apply_activation_state()
         self._show_outcome(f"{self.current_context} closed", problems)
+        self._follow_card()
 
     # ------------------------------------- Finder / Firefox windows
     def _in_background(self, work, done):
@@ -816,6 +927,7 @@ class ContextManagerApp:
             self._apply_activation_state()
             self._show_outcome(f"{ctx.name} activated",
                                [str(error)] if error else self.windows.problems)
+            self._follow_card()
 
         self._in_background(lambda: self.windows.recreate_windows(saved), done)
 
@@ -905,13 +1017,45 @@ class ContextManagerApp:
             state=on(usable and self._selected_file() is not None))
         self.notes.config(state=on(usable), fg=self._notes_fg())
 
+    def _card_for_button(self):
+        """The card on the reader, or None after saying what to do."""
+        if self._card_on_reader is None:
+            self.status_msg.config(
+                text="Place a card on the reader first" if self.scanner_on
+                else "Connect to the scanner first, then place a card on it")
+        return self._card_on_reader
+
     def on_associate_card(self):
-        print(f"[Card] Associate Card with: {self.current_context}")
-        self.status_msg.config(text=f"Card associated with {self.current_context}")
+        uid = self._card_for_button()
+        if uid is None:
+            return
+        try:
+            self.store.associate_card(self.current_context_id, uid)
+        except CardInUseError as exc:
+            self.status_msg.config(
+                text=f"This card belongs to {exc.context_name}. Disassociate "
+                     "it there first")
+            return
+        except StoreError as exc:
+            self._report(f"Card not associated: {exc}")
+            return
+        print(f"[Card] Associated {uid} with: {self.current_context}")
+        self.status_msg.config(
+            text=f"Card associated with {self.current_context}")
 
     def on_disassociate_card(self):
-        print(f"[Card] Disassociate Card from: {self.current_context}")
-        self.status_msg.config(text=f"Card disassociated from {self.current_context}")
+        uid = self._card_for_button()
+        if uid is None:
+            return
+        ctx = self.store.context_for_card(uid)
+        if ctx is None or ctx.id != self.current_context_id:
+            self.status_msg.config(
+                text=f"This card isn't associated with {self.current_context}")
+            return
+        self.store.disassociate_card(uid)
+        print(f"[Card] Disassociated {uid} from: {self.current_context}")
+        self.status_msg.config(
+            text=f"Card disassociated from {self.current_context}")
 
     def on_file_selected(self, _event=None):
         f = self._selected_file()
@@ -1224,6 +1368,9 @@ class ContextManagerApp:
     def on_quit(self):
         self._commit_rename()
         self._flush_notes()
+        self.reader.stop()
+        if self._reader_after is not None:
+            self.root.after_cancel(self._reader_after)
         self.store.close()
         print("[Store] Saved and closed the database")
         self.root.destroy()
