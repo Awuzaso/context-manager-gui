@@ -2,7 +2,8 @@
 Storage layer for the Work Context Manager (WCM) prototype.
 
 A small SQLite-backed store for contexts, the file aliases inside them,
-the RFID/NFC cards associated with them, and one note per context.
+the RFID/NFC cards associated with them, one note per context, and the
+windows that were open when a context was last closed.
 The GUI calls this module instead of touching the database directly.
 
 Data model
@@ -12,8 +13,11 @@ context_items   file/folder aliases in a context (path + kind)
 cards           RFID/NFC cards; a context can have many cards
                 (e.g. one at home, one at the office), each card
                 belongs to exactly one context
+window_sets     the Finder / Firefox windows saved when a context was last
+                closed: one row per context and app, with the windows as
+                JSON in the format described in resumption.py
 
-Deleting a context deletes its items and cards with it.
+Deleting a context deletes its items, cards and saved windows with it.
 
 Usage
 -----
@@ -26,6 +30,7 @@ Usage
 Pass ":memory:" as the path for a throwaway in-memory database (tests).
 """
 
+import json
 import os
 import re
 import sqlite3
@@ -37,7 +42,7 @@ from typing import List, Optional
 DEFAULT_DB_PATH = os.path.expanduser(
     "~/Library/Application Support/WCM/wcm.sqlite3")
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 # Local time, sortable as text, and one of the formats the GUI's
 # "Date Last Accessed" column already knows how to read.
@@ -75,6 +80,17 @@ CREATE TABLE cards (
 
 CREATE INDEX idx_context_items_context ON context_items(context_id);
 CREATE INDEX idx_cards_context ON cards(context_id);
+"""
+
+_SCHEMA_V2 = """
+CREATE TABLE window_sets (
+    context_id INTEGER NOT NULL
+               REFERENCES contexts(id) ON DELETE CASCADE,
+    app        TEXT    NOT NULL,
+    windows    TEXT    NOT NULL,
+    saved_at   TEXT    NOT NULL,
+    PRIMARY KEY (context_id, app)
+);
 """
 
 
@@ -189,7 +205,11 @@ class ContextStore:
             self._conn.executescript(_SCHEMA_V1)
             self._conn.execute("PRAGMA user_version = 1")
             self._conn.commit()
-        # Future schema changes go here: `if version < 2: ...`
+        if version < 2:
+            self._conn.executescript(_SCHEMA_V2)
+            self._conn.execute("PRAGMA user_version = 2")
+            self._conn.commit()
+        # Future schema changes go here: `if version < 3: ...`
 
     def _require_context(self, context_id):
         row = self._conn.execute(
@@ -246,7 +266,7 @@ class ContextStore:
         return self.get_context(context_id)
 
     def delete_context(self, context_id) -> bool:
-        """Delete a context and its items and cards. False if not found."""
+        """Delete a context and everything in it. False if not found."""
         with self._conn:
             cur = self._conn.execute(
                 "DELETE FROM contexts WHERE id = ?", (context_id,))
@@ -267,6 +287,26 @@ class ContextStore:
             self._conn.execute(
                 "UPDATE contexts SET notes = ? WHERE id = ?",
                 (text or "", context_id))
+
+    # -- windows ----------------------------------------------------------
+    def save_windows(self, context_id, window_sets) -> None:
+        """Replace the context's saved windows, e.g. {"finder": [...],
+        "firefox": [...]}. An app that isn't mentioned keeps what it had."""
+        self._require_context(context_id)
+        saved_at = now_timestamp()
+        with self._conn:        # all apps together, or none
+            self._conn.executemany(
+                "INSERT OR REPLACE INTO window_sets"
+                " (context_id, app, windows, saved_at) VALUES (?, ?, ?, ?)",
+                [(context_id, app, json.dumps(windows), saved_at)
+                 for app, windows in window_sets.items()])
+
+    def load_windows(self, context_id) -> dict:
+        """The windows saved for this context, by app ({} if none)."""
+        rows = self._conn.execute(
+            "SELECT app, windows FROM window_sets WHERE context_id = ?",
+            (context_id,))
+        return {row["app"]: json.loads(row["windows"]) for row in rows}
 
     # -- items (file aliases) ---------------------------------------------
     def list_items(self, context_id) -> List[Item]:

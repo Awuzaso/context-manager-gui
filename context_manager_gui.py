@@ -2,8 +2,9 @@
 Context Manager GUI (tkinter recreation).
 
 Contexts, their file aliases and notes are saved in a SQLite database
-(see wcm_store.py). Card and scanner actions are still stubs that print
-to the terminal.
+(see wcm_store.py). Closing a context saves and closes the open Finder and
+Firefox windows, and activating it reopens them (see resumption.py). Card and
+scanner actions are still stubs that print to the terminal.
 
 Run with:
     python3 context_manager_gui.py                 # your real data
@@ -19,10 +20,12 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import tkinter as tk
 from datetime import datetime
 from tkinter import ttk
 
+from resumption import ContextWindows
 from sample_data import load_sample_data
 from wcm_store import (DEFAULT_DB_PATH, ContextStore, DuplicateItemError,
                        DuplicateNameError, StoreError)
@@ -195,7 +198,9 @@ def format_timestamp(ts, empty=NO_DATE):
 
 
 class ContextManagerApp:
-    def __init__(self, root: tk.Tk, store=None):
+    def __init__(self, root: tk.Tk, store=None, windows=None):
+        """`windows` (a ContextWindows) saves, closes and reopens the Finder
+        and Firefox windows; without it they are left alone."""
         self.root = root
         self.root.title("Context Manager")
         self.root.geometry("980x800")
@@ -203,6 +208,8 @@ class ContextManagerApp:
 
         # Without a store (e.g. in quick tests) use a throwaway one.
         self.store = store if store is not None else ContextStore(":memory:")
+
+        self.windows = windows
 
         self.current_context = None      # name shown in the heading
         self.current_context_id = None   # its id in the database
@@ -228,6 +235,7 @@ class ContextManagerApp:
         # contexts and pre-select the most recently activated one, so
         # "Activate Context" is ready to use.
         self.context_active = False
+        self._busy = None   # "opening" / "closing" while windows are handled
         self._setup_locking()
         recent = self._load_contexts()
         if recent is not None:
@@ -384,7 +392,7 @@ class ContextManagerApp:
             self.right_btns[text] = btn
 
         self.status_msg = tk.Label(
-            parent, text="",
+            parent, text="", wraplength=440,
             bg=RIGHT_BG, fg="#9a9a9a", font=("Helvetica", 13),
         )
         self.status_msg.pack(pady=(6, 30))
@@ -719,6 +727,8 @@ class ContextManagerApp:
 
     def on_activate_context(self):
         self._commit_rename()
+        if self.context_active or self._busy:
+            return
         iid = self._selected_context_iid()
         if not iid:
             print("[Context] Activate Context: no context selected")
@@ -732,18 +742,104 @@ class ContextManagerApp:
                               format_timestamp(ctx.last_accessed_at))
         self._resort_contexts()
         self.context_active = True
-        self._apply_activation_state()
         print(f"[Context] Activate Context: {ctx.name}")
         self.status_msg.config(text=f"{ctx.name} activated")
+        self._reopen_windows(ctx)
+        self._apply_activation_state()
 
     def on_close_context(self):
-        if not self.context_active:
+        if not self.context_active or self._busy:
             return
         self._flush_notes()
+        print(f"[Context] Close Current Context: {self.current_context}")
+        if self.windows is None:
+            self._finish_closing()
+            return
+        self._busy = "closing"
+        self._apply_activation_state()
+        self.status_msg.config(
+            text=f"Saving {self.current_context}'s windows…")
+        self._in_background(self.windows.save_windows, self._windows_saved)
+
+    def _finish_closing(self, problems=()):
+        self._busy = None
         self.context_active = False
         self._apply_activation_state()
-        print(f"[Context] Close Current Context: {self.current_context}")
-        self.status_msg.config(text=f"{self.current_context} closed")
+        self._show_outcome(f"{self.current_context} closed", problems)
+
+    # ------------------------------------- Finder / Firefox windows
+    def _in_background(self, work, done):
+        """Run `work()` in a thread, then `done(result, error)` back here.
+        `work` must not touch the GUI or the database."""
+        outcome = []
+
+        def run():
+            try:
+                outcome.append((work(), None))
+            except Exception as exc:   # whatever it is, don't stay busy
+                outcome.append((None, exc))
+
+        def check():
+            if outcome:
+                done(*outcome[0])
+            else:
+                self.root.after(100, check)
+
+        threading.Thread(target=run, daemon=True).start()
+        self.root.after(100, check)
+
+    def _show_outcome(self, message, problems):
+        for problem in problems:
+            print(f"[Windows] {problem}")
+        if problems:
+            message += f". {problems[0]}"
+            if len(problems) > 1:
+                message += f" (+{len(problems) - 1} more, see the terminal)"
+        self.status_msg.config(text=message)
+
+    def _reopen_windows(self, ctx):
+        """Rebuild the windows saved when `ctx` was last closed."""
+        if self.windows is None:
+            return
+        try:
+            saved = self.store.load_windows(ctx.id)
+        except StoreError as exc:
+            self._report(f"Couldn't load {ctx.name}'s windows: {exc}")
+            return
+        if not any(saved.values()):
+            return
+        self._busy = "opening"
+        self.status_msg.config(text=f"Reopening {ctx.name}'s windows…")
+
+        def done(_result, error):
+            self._busy = None
+            self._apply_activation_state()
+            self._show_outcome(f"{ctx.name} activated",
+                               [str(error)] if error else self.windows.problems)
+
+        self._in_background(lambda: self.windows.recreate_windows(saved), done)
+
+    def _windows_saved(self, saved, error):
+        """Store the windows, and close them only once that has worked."""
+        problems = [str(error)] if error else list(self.windows.problems)
+        if saved:
+            try:
+                self.store.save_windows(self.current_context_id, saved)
+            except StoreError as exc:
+                problems.append(f"Windows not saved, so left open: {exc}")
+                saved = None
+        if not saved:
+            self._finish_closing(problems)
+            return
+        print("[Windows] Saved " + ", ".join(
+            f"{len(windows)} {app.capitalize()} window(s)"
+            for app, windows in saved.items()))
+
+        def done(_result, error):
+            self._finish_closing(
+                problems + ([str(error)] if error else self.windows.problems))
+
+        self._in_background(self.windows.close_windows, done)
 
     # ------------------------------------------------------ activation state
     def _setup_locking(self):
@@ -770,6 +866,10 @@ class ContextManagerApp:
                 row_tags.add("locked")
             tree.item(iid, tags=tuple(row_tags))
 
+    def _is_usable(self):
+        """Can the right pane be used? Only while a context is active."""
+        return self.context_active and self._busy != "closing"
+
     def _apply_activation_state(self):
         """Enable/disable widgets for the activated vs. not-activated state.
 
@@ -777,8 +877,11 @@ class ContextManagerApp:
                        (when a context is selected).
         Activated:     left pane locked except Pop-Up Box + Connect;
                        right pane usable except "Activate Context".
+        While windows are being reopened, "Close Current Context" waits; while
+        they are being saved and closed, everything does.
         """
         active = self.context_active
+        usable = self._is_usable()
         on = lambda flag: "normal" if flag else "disabled"
         has_ctx = self._selected_context_iid() is not None
 
@@ -790,16 +893,17 @@ class ContextManagerApp:
         # Right pane
         self.right_btns["Activate Context"].config(
             state=on(not active and has_ctx))
-        for name in ("Close Current Context", "Associate Card",
-                     "Disassociate Card"):
-            self.right_btns[name].config(state=on(active))
-        if not active:
+        self.right_btns["Close Current Context"].config(
+            state=on(active and not self._busy))
+        for name in ("Associate Card", "Disassociate Card"):
+            self.right_btns[name].config(state=on(usable))
+        if not usable:
             self.file_tree.selection_remove(self.file_tree.selection())
             self._update_path_bar(None)
-        self._set_tree_locked(self.file_tree, not active)
+        self._set_tree_locked(self.file_tree, not usable)
         self.remove_btn.config(
-            state=on(active and self._selected_file() is not None))
-        self.notes.config(state=on(active), fg=self._notes_fg())
+            state=on(usable and self._selected_file() is not None))
+        self.notes.config(state=on(usable), fg=self._notes_fg())
 
     def on_associate_card(self):
         print(f"[Card] Associate Card with: {self.current_context}")
@@ -814,7 +918,7 @@ class ContextManagerApp:
         if f:
             print(f"[Files] Selected file: {f}")
         self.remove_btn.config(
-            state="normal" if f and self.context_active else "disabled")
+            state="normal" if f and self._is_usable() else "disabled")
         self._update_path_bar(f)
 
     def on_file_double_clicked(self, _event=None):
@@ -994,7 +1098,7 @@ class ContextManagerApp:
         return ext or "file"
 
     def on_drag_enter(self, event):
-        if not self.context_active:
+        if not self._is_usable():
             self.status_msg.config(
                 text="Activate a context before adding files")
             return "refuse_drop"
@@ -1007,7 +1111,7 @@ class ContextManagerApp:
 
     def on_files_dropped(self, event):
         self.files_section.config(highlightbackground=RIGHT_BG)
-        if not self.context_active:
+        if not self._is_usable():
             print("[Files] Drop ignored - activate a context first")
             self.status_msg.config(
                 text="Activate a context before adding files")
@@ -1049,7 +1153,7 @@ class ContextManagerApp:
                                    format_timestamp(item.last_opened_at, ""))
                 self._item_ids[item.path] = item.id
         # Keep new rows greyed out / clickable to match the activation state.
-        self._set_tree_locked(self.file_tree, not self.context_active)
+        self._set_tree_locked(self.file_tree, not self._is_usable())
         self._update_path_bar(None)
 
     # ---------------------------------------------------------------- notes
@@ -1057,7 +1161,7 @@ class ContextManagerApp:
         return "" if self._notes_placeholder else self.notes.get("1.0", "end-1c")
 
     def _notes_fg(self):
-        greyed = self._notes_placeholder or not self.context_active
+        greyed = self._notes_placeholder or not self._is_usable()
         return "#9a9a9a" if greyed else "black"
 
     def _show_notes(self, text):
@@ -1141,18 +1245,22 @@ def parse_args(argv=None):
 
 if __name__ == "__main__":
     args = parse_args()
+    windows = None
     if args.sample_data:
+        # Nothing is kept in this mode, so never close anyone's windows.
         store = ContextStore(":memory:")
         load_sample_data(store)
         print("[Store] Using a temporary sample database - changes are "
-              "not saved")
+              "not saved, and Finder and Firefox windows are left alone")
     else:
         store = ContextStore(args.db)
         print(f"[Store] Using database: {store.path}")
+        if sys.platform == "darwin":
+            windows = ContextWindows()
 
     # TkinterDnD.Tk is a drop-in replacement for tk.Tk that enables DnD.
     root = TkinterDnD.Tk() if DND_AVAILABLE else tk.Tk()
-    ContextManagerApp(root, store)
+    ContextManagerApp(root, store, windows)
     if args.sample_data:
         root.title("Context Manager — sample data (not saved)")
     root.mainloop()
